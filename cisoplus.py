@@ -101,13 +101,12 @@ def both_endian(data, offset, width):
 		raise FormatError("ISO-9660 record has mismatched byte-order fields")
 	return little
 
-
 class ISO9660:
 	def __init__(self, stream):
 		self.stream = stream
-		image_size = os.fstat(stream.fileno()).st_size
+		self.image_size = os.fstat(stream.fileno()).st_size
 
-		for sector in range(16, image_size // SECTOR):
+		for sector in range(16, self.image_size // SECTOR):
 			data = read_at(stream, sector * SECTOR, SECTOR, "volume descriptor")
 			if data[1:7] != b"CD001\x01":
 				raise FormatError("Expected an ISO-9660 volume descriptor")
@@ -117,7 +116,7 @@ class ISO9660:
 				if both_endian(data, 128, 2) != SECTOR:
 					raise FormatError("ISO scan requires 2048-byte logical blocks")
 				self.volume_size = both_endian(data, 80, 4) * SECTOR
-				if not (sector + 1) * SECTOR <= self.volume_size <= image_size:
+				if not (sector + 1) * SECTOR <= self.volume_size <= self.image_size:
 					raise FormatError("Invalid or truncated ISO-9660 volume")
 				self.root = self._record(data[156:156 + data[156]])
 				if not self.root.directory or self.root.name != "\x00":
@@ -141,8 +140,6 @@ class ISO9660:
 
 		offset = (both_endian(record, 2, 4) + record[1]) * SECTOR
 		size = both_endian(record, 10, 4)
-		if offset + size > self.volume_size:
-			raise FormatError("ISO-9660 extent lies outside the volume")
 
 		name = record[33:33 + name_length].decode("latin-1")
 		base, separator, version = name.rpartition(";")
@@ -152,6 +149,18 @@ class ISO9660:
 		directory = bool(flags & 2)
 		if directory and not size:
 			raise FormatError("Empty ISO-9660 directory extent")
+
+		# Directories must fit in the declared volume. Regular files can
+		# extend into trailing sectors, but never past the actual image.
+		limit = self.volume_size if directory else self.image_size
+		end = offset + size
+		if end > limit:
+			boundary = "declared volume" if directory else "image file"
+			raise FormatError(
+				f"ISO-9660 entry {name!r}: byte range [{offset}, {end}) "
+				f"exceeds the {boundary} size ({limit} bytes)"
+			)
+
 		return Entry(name, offset, size, directory)
 
 	def _children(self, entry):
@@ -200,8 +209,10 @@ class ISO9660:
 	def _find(self, path):
 		entry = self.root
 		for part in filter(None, path.split("/")):
-			entry = next((child for child in self._children(entry)
-						  if child.name == part), None)
+			entry = next(
+				(child for child in self._children(entry) if child.name == part),
+				None,
+			)
 			if entry is None:
 				raise FileNotFoundError(path)
 		return entry
@@ -218,14 +229,20 @@ class ISO9660:
 
 
 def scan_iso(stream, store_media, zero_updates):
+	iso = ISO9660(stream)
 	store, zero = [], []
-	for path, entry in ISO9660(stream).entries():
+
+	for path, entry in iso.entries():
 		if entry.directory or not entry.size:
 			continue
 
 		start = entry.offset // SECTOR
 		if zero_updates and path.upper() in UPDATE_FILES:
-			# Only replace whole sectors covered by the update file.
+			# The relaxed read limit must not authorize zeroing sectors.
+			if entry.offset + entry.size > iso.volume_size:
+				raise FormatError(
+					f"Refusing to zero {path!r}: extent exceeds the declared ISO-9660 volume"
+				)
 			end = start + entry.size // SECTOR
 			if start < end:
 				zero.append((start, end))
@@ -235,7 +252,6 @@ def scan_iso(stream, store_media, zero_updates):
 				store.append((start, start + ceil_div(entry.size, SECTOR)))
 
 	return store, zero
-
 
 def range_checker(ranges):
 	"""Test membership as block numbers increase, without a per-block map."""
