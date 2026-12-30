@@ -11,19 +11,23 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
-	sector           = 2048
-	headerSize       = 24
-	plainFlag        = uint32(0x80000000)
-	offsetMask       = plainFlag - 1
-	maxReadBlock     = 1 << 20
-	bufferSize       = 64 << 10
-	defaultThreshold = 0.85
+	sector             = 2048
+	headerSize         = 24
+	plainFlag          = uint32(0x80000000)
+	offsetMask         = plainFlag - 1
+	maxReadBlock       = 1 << 20
+	bufferSize         = 64 << 10
+	decodeBufferBudget = 64 << 20
+	defaultThreshold   = 0.75
+	maxThreads         = 256
 )
 
 var le = binary.LittleEndian
@@ -38,12 +42,15 @@ func ceilDiv(n, d uint64) uint64 {
 func readAt(r io.ReaderAt, p []byte, offset uint64, label string) error {
 	n, err := r.ReadAt(p, int64(offset))
 	if n != len(p) {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
 		return fmt.Errorf("reading %s: got %d of %d bytes: %w", label, n, len(p), err)
 	}
 	return nil
 }
 
-// Write to a temporary file in the same directory, then rename it on success.
+// Keep the destination unchanged until processing and all writes succeed.
 func replaceOutput(src *os.File, destination string, write func(*os.File) error) error {
 	if dstInfo, err := os.Stat(destination); err == nil {
 		srcInfo, err := src.Stat()
@@ -85,6 +92,96 @@ func reportProgress(done, total uint64, enabled bool) {
 	}
 }
 
+// Prepare and write run in block order on the caller's goroutine.
+// Each worker gets its own codec. Slots are reused only after writing.
+func processBlocks[T any](
+	count uint64,
+	workers int,
+	prepare func(uint64, *T) error,
+	newWorker func() func(*T) error,
+	write func(uint64, *T) error,
+) error {
+	if count == 0 {
+		return nil
+	}
+	workers = int(min(uint64(workers), count))
+	if workers == 1 {
+		work := newWorker()
+		var task T
+		for block := uint64(0); block < count; block++ {
+			if err := prepare(block, &task); err != nil {
+				return fmt.Errorf("block %d: %w", block, err)
+			}
+			if err := work(&task); err != nil {
+				return fmt.Errorf("block %d: %w", block, err)
+			}
+			if err := write(block, &task); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	type slot struct {
+		task T
+		done chan error
+	}
+
+	window := min(uint64(2*workers), count)
+	slots := make([]slot, int(window))
+	jobs := make(chan *slot, len(slots))
+	var pool sync.WaitGroup
+	pool.Add(workers)
+
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer pool.Done()
+			work := newWorker()
+			for s := range jobs {
+				s.done <- work(&s.task)
+			}
+		}()
+	}
+	defer func() {
+		close(jobs)
+		pool.Wait()
+	}()
+
+	submit := func(block uint64, s *slot) error {
+		if err := prepare(block, &s.task); err != nil {
+			return fmt.Errorf("block %d: %w", block, err)
+		}
+		jobs <- s
+		return nil
+	}
+
+	for i := range slots {
+		// One result per slot; workers can finish even after an output error.
+		slots[i].done = make(chan error, 1)
+		if err := submit(uint64(i), &slots[i]); err != nil {
+			return err
+		}
+	}
+
+	next := window
+	for block := uint64(0); block < count; block++ {
+		s := &slots[block%window]
+		if err := <-s.done; err != nil {
+			return fmt.Errorf("block %d: %w", block, err)
+		}
+		if err := write(block, &s.task); err != nil {
+			return err
+		}
+		if next < count {
+			if err := submit(next, s); err != nil {
+				return err
+			}
+			next++
+		}
+	}
+	return nil
+}
+
 // ISO-9660 primary-volume reader.
 
 type isoEntry struct {
@@ -93,11 +190,19 @@ type isoEntry struct {
 	directory    bool
 }
 
-type iso9660 struct {
+/*type iso9660 struct {
 	r          io.ReaderAt
 	volumeSize uint64
 	root       isoEntry
+}*/
+
+type iso9660 struct {
+	r          io.ReaderAt
+	volumeSize uint64
+	imageSize  uint64
+	root       isoEntry
 }
+
 
 func bothEndian(p []byte, offset, width int) (uint64, error) {
 	var little, big uint64
@@ -146,7 +251,9 @@ func openISO(r io.ReaderAt, imageSize uint64) (*iso9660, error) {
 			return nil, errors.New("invalid or truncated ISO-9660 volume")
 		}
 
-		iso := &iso9660{r: r, volumeSize: volumeSize}
+		//iso := &iso9660{r: r, volumeSize: volumeSize}
+		iso := &iso9660{r: r, volumeSize: volumeSize, imageSize: imageSize}
+
 		iso.root, err = iso.record(p[156 : 156+int(p[156])])
 		if err != nil {
 			return nil, err
@@ -180,11 +287,22 @@ func (iso *iso9660) record(p []byte) (isoEntry, error) {
 		return isoEntry{}, err
 	}
 	offset := (extent + uint64(p[1])) * sector
-	if offset+size > iso.volumeSize {
+	/*if offset+size > iso.volumeSize {
 		return isoEntry{}, errors.New("ISO-9660 extent lies outside the volume")
+	}*/
+	// Directories must fit within the declared volume. Regular file data
+	// may extend into trailing sectors that are present in the image.
+	limit := iso.imageSize
+	if p[25]&2 != 0 {
+		limit = iso.volumeSize
+	}
+	if end := offset + size; end > limit {
+		return isoEntry{}, fmt.Errorf(
+			"ISO-9660 entry %q: byte range [%d,%d) exceeds limit %d",
+			p[33:33+nameLen], offset, end, limit,
+		)
 	}
 
-	// Convert Latin-1 identifiers to UTF-8 and strip numeric version suffixes.
 	runes := make([]rune, nameLen)
 	for i, b := range p[33 : 33+nameLen] {
 		runes[i] = rune(b)
@@ -231,7 +349,7 @@ func (d *dirReader) next() (isoEntry, error) {
 
 		n := int(d.buf[d.pos])
 		if n == 0 {
-			d.pos = d.used // Padding runs to the end of the sector.
+			d.pos = d.used
 			continue
 		}
 		if n > d.used-d.pos {
@@ -266,6 +384,7 @@ func (iso *iso9660) walk(visit func(string, isoEntry) error) error {
 		if err != nil {
 			return err
 		}
+
 		path := top.path + "/" + e.name
 		if err := visit(path, e); err != nil {
 			return err
@@ -353,15 +472,23 @@ func scanISO(src io.ReaderAt, size uint64, storeMedia, zeroUpdates bool) (store,
 		if e.directory || e.size == 0 {
 			return nil
 		}
-
 		start := e.offset / sector
 		if zeroUpdates {
 			switch strings.ToUpper(path) {
+			/*case "/PSP_GAME/SYSDIR/UPDATE/DATA.BIN", "/PSP_GAME/SYSDIR/UPDATE/EBOOT.BIN":
+				if whole := e.size / sector; whole > 0 {
+					zero = append(zero, blockRange{start, start + whole})
+				}
+				return nil */
 			case "/PSP_GAME/SYSDIR/UPDATE/DATA.BIN", "/PSP_GAME/SYSDIR/UPDATE/EBOOT.BIN":
+				if e.offset+e.size > iso.volumeSize {
+					return fmt.Errorf("refusing to zero %q: extent exceeds the declared ISO-9660 volume", path)
+				}
 				if whole := e.size / sector; whole > 0 {
 					zero = append(zero, blockRange{start, start + whole})
 				}
 				return nil
+
 			}
 		}
 		if storeMedia {
@@ -381,7 +508,7 @@ func scanISO(src io.ReaderAt, size uint64, storeMedia, zeroUpdates bool) (store,
 	return store, zero, err
 }
 
-// Walk sorted intervals in order instead of keeping a map entry per sector.
+// The caller checks block numbers in ascending order.
 func rangeChecker(ranges []blockRange) func(uint64) bool {
 	sort.Slice(ranges, func(i, j int) bool { return ranges[i].start < ranges[j].start })
 	return func(block uint64) bool {
@@ -407,7 +534,7 @@ func chooseAlignment(total, tableEnd uint64) (uint8, error) {
 	return 0, errors.New("input is too large for the CISO v1 block index")
 }
 
-func compressISO(source, destination string, level int, threshold float64, storeMedia, zeroUpdates, progress bool) error {
+func compressISO(source, destination string, level int, threshold float64, threads int, storeMedia, zeroUpdates, progress bool) error {
 	if level < 0 || level > 9 {
 		return errors.New("compression level must be between 0 and 9")
 	}
@@ -444,6 +571,11 @@ func compressISO(source, destination string, level int, threshold float64, store
 	storeBlock, zeroBlock := rangeChecker(store), rangeChecker(zero)
 	input := bufio.NewReaderSize(src, bufferSize)
 
+	compress := level > 0 && threshold > 0
+	if !compress {
+		threads = 1 // No DEFLATE work to distribute.
+	}
+
 	return replaceOutput(src, destination, func(dst *os.File) error {
 		var header [headerSize]byte
 		copy(header[:], "CISO")
@@ -458,7 +590,7 @@ func compressISO(source, destination string, level int, threshold float64, store
 			return err
 		}
 
-		// Index writes use WriteAt and don't move the payload cursor.
+		// Index writes use WriteAt without moving the payload cursor.
 		index := bufio.NewWriterSize(io.NewOffsetWriter(dst, headerSize), bufferSize)
 		output := bufio.NewWriterSize(dst, bufferSize)
 		var word [4]byte
@@ -468,63 +600,83 @@ func compressISO(source, destination string, level int, threshold float64, store
 			return err
 		}
 
-		var raw, zeros [sector]byte
+		var zeros [sector]byte
 		position, remaining := tableEnd, total
 		pad := func() error {
 			n := (unit - position%unit) % unit
-			if n == 0 {
-				return nil
+			if n != 0 {
+				if _, err := output.Write(zeros[:n]); err != nil {
+					return err
+				}
+				position += n
 			}
-			if _, err := output.Write(zeros[:n]); err != nil {
-				return err
-			}
-			position += n
 			return nil
 		}
 
-		var packed bytes.Buffer
-		var encoder *flate.Writer
-		if level > 0 && threshold > 0 {
-			var err error
-			encoder, err = flate.NewWriter(&packed, level)
-			if err != nil {
-				return err
-			}
+		type task struct {
+			raw        [sector]byte
+			size       int
+			tryDeflate bool
+			useDeflate bool
+			packed     bytes.Buffer
 		}
 
-		for block := uint64(0); block < blocks; block++ {
-			if err := pad(); err != nil {
-				return err
-			}
-			size := min(remaining, uint64(sector))
-			data := raw[:size]
+		prepare := func(block uint64, t *task) error {
+			t.size = int(min(remaining, uint64(sector)))
+			data := t.raw[:t.size]
 			if _, err := io.ReadFull(input, data); err != nil {
-				return fmt.Errorf("reading input block %d: %w", block, err)
+				return fmt.Errorf("reading input: %w", err)
 			}
-			remaining -= size
+			remaining -= uint64(t.size)
 			if zeroBlock(block) {
 				clear(data)
 			}
+			t.tryDeflate = compress && !storeBlock(block)
+			return nil
+		}
 
-			entry := uint32(position>>shift) | plainFlag
-			payload := data
-			if encoder != nil && !storeBlock(block) {
-				packed.Reset()
-				encoder.Reset(&packed)
-				if _, err := encoder.Write(data); err != nil {
+		newWorker := func() func(*task) error {
+			var encoder *flate.Writer
+			return func(t *task) error {
+				t.useDeflate = false
+				if !t.tryDeflate {
+					return nil
+				}
+
+				t.packed.Reset()
+				if encoder == nil {
+					var err error
+					encoder, err = flate.NewWriter(&t.packed, level)
+					if err != nil {
+						return err
+					}
+				} else {
+					encoder.Reset(&t.packed)
+				}
+				if _, err := encoder.Write(t.raw[:t.size]); err != nil {
 					return err
 				}
 				if err := encoder.Close(); err != nil {
 					return err
 				}
 
-				// Keep DEFLATE only if it meets the ratio and saves aligned space.
-				candidateSize := uint64(packed.Len())
-				if float64(candidateSize) <= float64(size)*threshold &&
-					ceilDiv(candidateSize, unit) < ceilDiv(size, unit) {
-					payload = packed.Bytes()
-					entry &^= plainFlag
-				}
+				n, size := uint64(t.packed.Len()), uint64(t.size)
+				t.useDeflate = float64(n) <= float64(size)*threshold &&
+					ceilDiv(n, unit) < ceilDiv(size, unit)
+				return nil
+			}
+		}
+
+		write := func(block uint64, t *task) error {
+			if err := pad(); err != nil {
+				return err
+			}
+			entry := uint32(position >> shift)
+			payload := t.raw[:t.size]
+			if t.useDeflate {
+				payload = t.packed.Bytes()
+			} else {
+				entry |= plainFlag
 			}
 
 			if err := putEntry(entry); err != nil {
@@ -535,8 +687,12 @@ func compressISO(source, destination string, level int, threshold float64, store
 			}
 			position += uint64(len(payload))
 			reportProgress(block+1, blocks, progress)
+			return nil
 		}
 
+		if err := processBlocks(blocks, threads, prepare, newWorker, write); err != nil {
+			return err
+		}
 		if _, err := input.ReadByte(); err == nil {
 			return errors.New("input grew during compression")
 		} else if err != io.EOF {
@@ -561,7 +717,7 @@ func compressISO(source, destination string, level int, threshold float64, store
 	})
 }
 
-// The extra output byte allows oversized blocks to be rejected.
+// The extra byte detects expansion beyond the declared block size.
 func inflateBlock(decoder io.Reader, out []byte, expected int) error {
 	n := 0
 	for {
@@ -583,7 +739,7 @@ func inflateBlock(decoder io.Reader, out []byte, expected int) error {
 	return nil
 }
 
-func decompressCSO(source, destination string, progress bool) error {
+func decompressCSO(source, destination string, threads int, progress bool) error {
 	src, err := os.Open(source)
 	if err != nil {
 		return err
@@ -595,6 +751,7 @@ func decompressCSO(source, destination string, progress bool) error {
 		return err
 	}
 	fileSize := uint64(info.Size())
+
 	var header [headerSize]byte
 	if err := readAt(src, header[:], 0, "CISO header"); err != nil {
 		return err
@@ -611,8 +768,9 @@ func decompressCSO(source, destination string, progress bool) error {
 		return errors.New("unsupported CISO block size or alignment")
 	}
 	if indexStart == 0 {
-		indexStart = headerSize // Legacy header.
+		indexStart = headerSize
 	}
+
 	blocks := ceilDiv(total, blockSize)
 	if indexStart < headerSize || indexStart > fileSize ||
 		blocks >= (fileSize-indexStart)/4 {
@@ -640,53 +798,88 @@ func decompressCSO(source, destination string, progress bool) error {
 		return errors.New("first CISO offset is outside the data area")
 	}
 
+	// Large declared block sizes reduce the number of in-flight buffers.
+	decodedSize := int(blockSize) + 1
+	threads = min(threads, max(1, decodeBufferBudget/(2*decodedSize)))
+
 	return replaceOutput(src, destination, func(dst *os.File) error {
 		output := bufio.NewWriterSize(dst, bufferSize)
-		buf := make([]byte, int(blockSize)+1)
-		packed := bufio.NewReader(src)
-		var decoder io.ReadCloser
 		remaining := total
 
-		for block := uint64(0); block < blocks; block++ {
+		type task struct {
+			start, end uint64
+			expected   int
+			plain      bool
+			data       []byte
+		}
+
+		prepare := func(_ uint64, t *task) error {
 			next, err := nextEntry()
 			if err != nil {
 				return err
 			}
 			end := uint64(next&offsetMask) << shift
 			if end <= start || end > fileSize {
-				return fmt.Errorf("invalid offsets for CISO block %d", block)
+				return errors.New("invalid CISO offsets")
 			}
-
 			expected := min(remaining, blockSize)
-			if entry&plainFlag != 0 {
-				if end-start < expected {
-					return fmt.Errorf("stored CISO block %d is too short", block)
-				}
-				if err := readAt(src, buf[:expected], start, "stored block"); err != nil {
-					return fmt.Errorf("CISO block %d: %w", block, err)
-				}
-			} else {
-				packed.Reset(io.NewSectionReader(src, int64(start), int64(end-start)))
-				if decoder == nil {
-					decoder = flate.NewReader(packed)
-					defer decoder.Close()
-				} else if err := decoder.(flate.Resetter).Reset(packed, nil); err != nil {
-					return err
-				}
-				if err := inflateBlock(decoder, buf, int(expected)); err != nil {
-					return fmt.Errorf("CISO block %d: %w", block, err)
-				}
+			plain := entry&plainFlag != 0
+			if plain && end-start < expected {
+				return errors.New("stored CISO block is too short")
 			}
 
-			// Some writers compress a full, padded final block.
-			if _, err := output.Write(buf[:expected]); err != nil {
-				return err
-			}
+			t.start, t.end = start, end
+			t.expected, t.plain = int(expected), plain
 			remaining -= expected
 			entry, start = next, end
-			reportProgress(block+1, blocks, progress)
+			return nil
 		}
 
+		newWorker := func() func(*task) error {
+			var packed *bufio.Reader
+			var decoder io.ReadCloser
+			var resetter flate.Resetter
+			return func(t *task) error {
+				if t.data == nil {
+					t.data = make([]byte, decodedSize)
+				}
+				if t.plain {
+					return readAt(src, t.data[:t.expected], t.start, "stored CISO block")
+				}
+
+				// SectionReader uses ReadAt, so workers never share a seek position.
+				section := io.NewSectionReader(src, int64(t.start), int64(t.end-t.start))
+				if decoder == nil {
+					packed = bufio.NewReader(section)
+					decoder = flate.NewReader(packed)
+					resetter = decoder.(flate.Resetter)
+				} else {
+					packed.Reset(section)
+					if err := resetter.Reset(packed, nil); err != nil {
+						return err
+					}
+				}
+				err := inflateBlock(decoder, t.data, t.expected)
+				closeErr := decoder.Close()
+				if err != nil {
+					return err
+				}
+				return closeErr
+			}
+		}
+
+		write := func(block uint64, t *task) error {
+			// A compressed final block may include padding; don't write it.
+			if _, err := output.Write(t.data[:t.expected]); err != nil {
+				return err
+			}
+			reportProgress(block+1, blocks, progress)
+			return nil
+		}
+
+		if err := processBlocks(blocks, threads, prepare, newWorker, write); err != nil {
+			return err
+		}
 		if blocks == 0 {
 			reportProgress(0, 0, progress)
 		}
@@ -694,27 +887,29 @@ func decompressCSO(source, destination string, progress bool) error {
 	})
 }
 
-// Move options ahead of paths so flags work before or after the filenames.
+// Allow options before or after filenames.
 func flagArgs(args []string) []string {
 	var options, paths []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		switch {
-		case arg == "--":
+		if arg == "--" {
 			paths = append(paths, args[i+1:]...)
-			i = len(args)
-		case arg == "-" || !strings.HasPrefix(arg, "-"):
+			break
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") {
 			paths = append(paths, arg)
-		default:
-			options = append(options, arg)
-			switch arg {
-			case "-l", "--l", "-level", "--level", "-threshold", "--threshold":
-				if i+1 == len(args) {
-					return options // Let flag report the missing value.
-				}
-				i++
-				options = append(options, args[i])
+			continue
+		}
+
+		options = append(options, arg)
+		switch arg {
+		case "-l", "--l", "-level", "--level",
+			"-threshold", "--threshold", "-j", "--j", "-threads", "--threads":
+			if i+1 == len(args) {
+				return options
 			}
+			i++
+			options = append(options, args[i])
 		}
 	}
 	return append(append(options, "--"), paths...)
@@ -727,7 +922,7 @@ func defaultOutput(source string, decompress bool) string {
 	}
 	ext := filepath.Ext(source)
 	if ext == filepath.Base(source) || ext == "." {
-		ext = "" // A name such as ".image" has no suffix to replace.
+		ext = ""
 	}
 	return strings.TrimSuffix(source, ext) + suffix
 }
@@ -741,7 +936,10 @@ func run(args []string) int {
 	}
 
 	var decompress, storeMedia, zeroUpdates, quiet, levelSet bool
+	var threads int
 	level := 6
+	defaultThreads := min(runtime.GOMAXPROCS(0), 8)
+
 	setLevel := func(s string) error {
 		n, err := strconv.Atoi(s)
 		if err != nil || n < 0 || n > 9 {
@@ -757,6 +955,8 @@ func run(args []string) int {
 	flags.Func("level", "same as -l", setLevel)
 	threshold := flags.Float64("threshold", defaultThreshold,
 		"maximum compressed-to-raw block size ratio, 0–1 (0 stores raw blocks)")
+	flags.IntVar(&threads, "j", defaultThreads, "worker count (1–256; 1 runs serially)")
+	flags.IntVar(&threads, "threads", defaultThreads, "same as -j")
 	flags.BoolVar(&storeMedia, "store-media", false, "store PSMF, RIFF, and PNG sectors uncompressed")
 	flags.BoolVar(&zeroUpdates, "zero-updates", false, "LOSSY: zero whole sectors of the two PSP update files")
 	flags.BoolVar(&quiet, "q", false, "hide progress")
@@ -770,6 +970,10 @@ func run(args []string) int {
 	}
 	if flags.NArg() < 1 || flags.NArg() > 2 {
 		flags.Usage()
+		return 2
+	}
+	if threads < 1 || threads > maxThreads {
+		fmt.Fprintf(os.Stderr, "cisoplus: worker count must be between 1 and %d\n", maxThreads)
 		return 2
 	}
 
@@ -794,9 +998,9 @@ func run(args []string) int {
 
 	var err error
 	if decompress {
-		err = decompressCSO(source, destination, progress)
+		err = decompressCSO(source, destination, threads, progress)
 	} else {
-		err = compressISO(source, destination, level, *threshold, storeMedia, zeroUpdates, progress)
+		err = compressISO(source, destination, level, *threshold, threads, storeMedia, zeroUpdates, progress)
 	}
 	if err != nil {
 		if progress {
