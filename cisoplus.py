@@ -20,6 +20,7 @@ OFFSET_MASK = PLAIN - 1
 INDEX_BATCH = 16_384
 MAX_READ_BLOCK = 1 << 20
 DEFLATE_WINDOW = -15
+DEFAULT_THRESHOLD = 0.75
 
 UPDATE_FILES = {
 	"/PSP_GAME/SYSDIR/UPDATE/DATA.BIN",
@@ -264,10 +265,12 @@ def choose_alignment(total, table_end):
 	raise ValueError("Input is too large for the CISO v1 block index")
 
 
-def compress_iso(source, destination, level=6, *, store_media=False,
-				 zero_updates=False, progress=False):
+def compress_iso(source, destination, level=6, *, threshold=DEFAULT_THRESHOLD,
+				 store_media=False, zero_updates=False, progress=False):
 	if not 0 <= level <= 9:
 		raise ValueError("Compression level must be between 0 and 9")
+	if not 0.0 <= threshold <= 1.0:
+		raise ValueError("Compression threshold must be between 0.0 and 1.0")
 
 	with open(source, "rb") as src:
 		total = os.fstat(src.fileno()).st_size
@@ -306,9 +309,14 @@ def compress_iso(source, destination, level=6, *, store_media=False,
 				entry = position >> shift
 				payload = raw
 				plain = True
-				if level and not (store and store_block(block)):
+
+				if level and threshold > 0 and not (store and store_block(block)):
 					candidate = zlib.compress(raw, level, wbits=DEFLATE_WINDOW)
-					if ceil_div(len(candidate), unit) < ceil_div(size, unit):
+					candidate_size = len(candidate)
+					if (
+						candidate_size <= size * threshold
+						and ceil_div(candidate_size, unit) < ceil_div(size, unit)
+					):
 						payload = candidate
 						plain = False
 
@@ -413,33 +421,56 @@ def decompress_cso(source, destination, *, progress=False):
 
 
 def main():
-	parser = argparse.ArgumentParser(description="Compress or decompress CISO v1 images.")
+	parser = argparse.ArgumentParser(
+		description="Compress or decompress CISO v1 images."
+	)
 	parser.add_argument("input")
-	parser.add_argument("output")
+	parser.add_argument(
+		"output",
+		nargs="?",
+		help="output path (default: next to the input, with a .cso or .iso suffix)",
+	)
 	parser.add_argument("-d", "--decompress", action="store_true")
-	parser.add_argument("-l", "--level", type=int, choices=range(10),
-						help="compression level, 0–9 (default: 6; 0 stores raw blocks)")
-	parser.add_argument("--store-media", action="store_true",
-						help="store sectors touching PSMF, RIFF, or PNG files uncompressed")
+	parser.add_argument(
+		"-l", "--level", type=int, choices=range(10),
+		help="compression level, 0–9 (default: 6; 0 stores raw blocks)",
+	)
+	parser.add_argument(
+		"--threshold", type=float,
+		help=f"maximum compressed-to-raw block size ratio, 0–1 "
+			 f"(default: {DEFAULT_THRESHOLD}; 0 stores raw blocks)",
+	)
+	parser.add_argument("--store-media", action="store_true")
 	parser.add_argument("--zero-updates", action="store_true",
-						help="LOSSY: zero whole sectors of the two PSP update files")
-	parser.add_argument("-q", "--quiet", action="store_true", help="hide progress")
+						help="LOSSY: zero whole sectors of PSP update files")
+	parser.add_argument("-q", "--quiet", action="store_true")
 	args = parser.parse_args()
 
 	if args.decompress and (
-		args.level is not None or args.store_media or args.zero_updates
+		args.level is not None or args.threshold is not None
+		or args.store_media or args.zero_updates
 	):
-		parser.error("--level, --store-media and --zero-updates are compression options")
+		parser.error(
+			"--level, --threshold, --store-media and --zero-updates "
+			"are compression options"
+		)
 
 	progress = not args.quiet and sys.stderr.isatty()
+
 	try:
+		output = args.output
+		if output is None:
+			suffix = ".iso" if args.decompress else ".cso"
+			output = Path(args.input).with_suffix(suffix)
+
 		if args.decompress:
-			decompress_cso(args.input, args.output, progress=progress)
+			decompress_cso(args.input, output, progress=progress)
 		else:
 			compress_iso(
 				args.input,
-				args.output,
+				output,
 				level=6 if args.level is None else args.level,
+				threshold=DEFAULT_THRESHOLD if args.threshold is None else args.threshold,
 				store_media=args.store_media,
 				zero_updates=args.zero_updates,
 				progress=progress,
@@ -449,6 +480,7 @@ def main():
 			print(file=sys.stderr)
 		print(f"cisoplus: {exc}", file=sys.stderr)
 		return 1
+
 	return 0
 
 
